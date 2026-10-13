@@ -526,6 +526,8 @@ class Grabber(threading.Thread):
         self.cap, self.from_file = cap, from_file
         self.cond = threading.Condition()
         self.img, self.alive, self.running = None, True, True
+        # не чаще раза в interval секунд: лишние кадры камеры пропускаются, даже не распаковываясь из MJPG
+        self.interval, self.last = 0.0, 0.0
         self.gamma, self.lut, self.n = 1.0, None, 0
 
     def lift(self, img):
@@ -542,7 +544,15 @@ class Grabber(threading.Thread):
 
     def run(self):
         while self.running:
-            ok, img = self.cap.read() if self.cap.isOpened() else (False, None)
+            if self.interval and not self.from_file and self.cap.isOpened():
+                ok = self.cap.grab()
+                # кадр раньше срока пропускаем (срок чуть раньше интервала — кадры камеры идут не идеально ровно)
+                if ok and time.monotonic() - self.last < self.interval * 0.85:
+                    continue
+                self.last = time.monotonic()
+                ok, img = self.cap.retrieve() if ok else (False, None)
+            else:
+                ok, img = self.cap.read() if self.cap.isOpened() else (False, None)
             if not ok and self.from_file and self.cap.isOpened():
                 self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # файл кончился — по кругу
                 continue
@@ -602,6 +612,7 @@ class Worker(QThread):
         self.bg_spec = None      # картинка/GIF/видео для фона (путь, правки)
         self.bg_blur = 60
         self.low_light = False   # True — камере можно ронять кадры в темноте ради яркости
+        self.fps60 = False       # False — обрабатываем 30 кадров в секунду: Discord больше и не показывает
         self.snapshot_to = None
         self._restart = False
         self._running = True
@@ -649,7 +660,9 @@ class Worker(QThread):
         """
         # три потока конвейера работают одновременно; если каждая операция OpenCV ещё и сама расползается
         # на все ядра, потоки толкаются и выходит медленнее — по 4 на операцию быстрее всего (замер: +30 %)
-        cv2.setNumThreads(max(2, min(4, (os.cpu_count() or 4) // 2)))
+        # на 30 кадрах хватает и одного потока на операцию, а лишние потоки только тратят процессор (замер: −30 %)
+        threads_60 = max(2, min(4, (os.cpu_count() or 4) // 2))
+        threads_for = None
         detector = cv2.FaceDetectorYN.create(str(MODEL), "", (320, 320), 0.6, 0.3, 50)
         clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
         tracker = Tracker()
@@ -879,6 +892,15 @@ class Worker(QThread):
                     vcam.close()
                     vcam = None
 
+            grab.interval = 0.0 if self.fps60 else 1 / 30
+            if threads_for is not self.fps60:
+                # число потоков меняем, только когда OpenCV нигде не занят: разбор кадра уже забран,
+                # дожидаемся вывода и вырезания фона (пул helper однопоточный — пустая задача встанет за ним)
+                if sent:
+                    sent.result()
+                helper.submit(lambda: None).result()
+                threads_for = self.fps60
+                cv2.setNumThreads(threads_60 if self.fps60 else 1)
             img = grab.get()
             if img is None and not grab.alive:
                 self.error.emit("Камера не отвечает. Проверьте, не занята ли она другой программой.")
@@ -1556,6 +1578,10 @@ class Main(QMainWindow):
                                    "Выключено — всегда максимум кадров (до 60), тёмный кадр осветляется программно.")
         self.low_light.setVisible(not IS_WIN)  # через DirectShow эту настройку камеры не задать
         s.addWidget(self.low_light)
+        self.fps60 = ToggleRow("60 кадров в секунду", False,
+                               "Discord показывает вебку в 30 кадров, так что 60 нужны разве что для OBS. "
+                               "Выключено — вдвое меньше нагрузка на процессор и меньше лагов в играх.")
+        s.addWidget(self.fps60)
         self.mirror = ToggleRow("Зеркалить превью", True)
         s.addWidget(self.mirror)
         self.vcam = ToggleRow("Виртуальная камера", False, self.vcam_idle_text())
@@ -1605,6 +1631,7 @@ class Main(QMainWindow):
         self.failsafe.toggle.toggled.connect(lambda v: setattr(self.worker, "failsafe", v))
         self.mirror.toggle.toggled.connect(lambda v: setattr(self.worker, "mirror", v))
         self.low_light.toggle.toggled.connect(self.worker.set_low_light)
+        self.fps60.toggle.toggled.connect(lambda v: setattr(self.worker, "fps60", v))
         self.rotate.toggle.toggled.connect(lambda v: setattr(self.worker, "rotate", v))
         self.match_color.toggle.toggled.connect(lambda v: setattr(self.worker, "match_color", v))
         self.keep_mouth.toggle.toggled.connect(lambda v: setattr(self.worker, "keep_mouth", v))
@@ -1652,6 +1679,9 @@ class Main(QMainWindow):
         self.low_light.toggle.setChecked(st.value("low_light", False, type=bool))
         self.low_light.toggle.set_knob(1.0 if self.low_light.toggle.isChecked() else 0.0)
         w.low_light = self.low_light.toggle.isChecked()
+        self.fps60.toggle.setChecked(st.value("fps60", False, type=bool))
+        self.fps60.toggle.set_knob(1.0 if self.fps60.toggle.isChecked() else 0.0)
+        w.fps60 = self.fps60.toggle.isChecked()
         self.hide_head.toggle.setChecked(st.value("hide_head", False, type=bool))
         self.hide_head.toggle.set_knob(1.0 if self.hide_head.toggle.isChecked() else 0.0)
         w.hide_head = self.hide_head.toggle.isChecked()
@@ -1716,6 +1746,7 @@ class Main(QMainWindow):
         st.setValue("vcam", self.vcam.toggle.isChecked())
         st.setValue("hide_head", self.hide_head.toggle.isChecked())
         st.setValue("low_light", self.low_light.toggle.isChecked())
+        st.setValue("fps60", self.fps60.toggle.isChecked())
 
     # ── свои маски ──
 
