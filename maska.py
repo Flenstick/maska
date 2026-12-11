@@ -30,16 +30,17 @@ import numpy as np
 import background
 import effects
 import face
+import stopmotion
 import updater
 from editor import EditDialog
 from PyQt6.QtCore import (QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSettings, QSize, QStandardPaths, Qt,
                           QThread, QTimer, pyqtProperty, pyqtSignal)
-from PyQt6.QtGui import (QColor, QFont, QFontDatabase, QFontMetricsF, QIcon, QImage, QImageReader, QPainter, QPainterPath,
-                         QPen)
-from PyQt6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel,
+from PyQt6.QtGui import (QColor, QFont, QFontDatabase, QFontMetricsF, QIcon, QImage, QImageReader, QKeySequence,
+                         QPainter, QPainterPath, QPen, QShortcut)
+from PyQt6.QtWidgets import (QAbstractButton, QApplication, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                              QMainWindow, QMenu, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget)
 
-VERSION = "1.4.2"
+VERSION = "1.5.0"
 IS_WIN = sys.platform == "win32"
 APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))  # в сборке PyInstaller — папка распаковки
 MODEL = APP_DIR / "models/face_detection_yunet_2023mar.onnx"
@@ -75,6 +76,25 @@ def shots_dir():
 
 
 # ───────────────────────────── обработка кадра ─────────────────────────────
+
+def box_flow(prev, gray, box):
+    """Сдвиг коробки по оптическому потоку от прошлого кадра; None — точки потеряны."""
+    H, W = gray.shape
+    x, y, w, h = (int(v) for v in box[:4])  # у лиц пятое число — наклон головы
+    x0, y0, x1, y1 = max(0, x), max(0, y), min(W, x + w), min(H, y + h)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return None
+    pts = cv2.goodFeaturesToTrack(prev[y0:y1, x0:x1], 60, 0.01, 3)
+    if pts is None or len(pts) < 6:
+        return None
+    pts = pts + np.float32([x0, y0])
+    nxt, st, _ = cv2.calcOpticalFlowPyrLK(prev, gray, pts, None, winSize=(21, 21), maxLevel=3)
+    ok = st.ravel() == 1
+    if ok.sum() < 6:
+        return None
+    d = np.median((nxt - pts)[ok].reshape(-1, 2), axis=0)
+    return float(d[0]), float(d[1])
+
 
 class Tracker:
     """Ведёт лица между кадрами, чтобы маска не слетала.
@@ -113,22 +133,7 @@ class Tracker:
         return abs(ca[0] - cb[0]) < max(a[2], b[2]) and abs(ca[1] - cb[1]) < max(a[3], b[3])
 
     def flow(self, gray, box):
-        """Сдвиг коробки по оптическому потоку от прошлого кадра; None — точки потеряны."""
-        H, W = gray.shape
-        x, y, w, h = (int(v) for v in box[:4])  # пятое число — наклон головы
-        x0, y0, x1, y1 = max(0, x), max(0, y), min(W, x + w), min(H, y + h)
-        if x1 - x0 < 8 or y1 - y0 < 8:
-            return None
-        pts = cv2.goodFeaturesToTrack(self.prev[y0:y1, x0:x1], 60, 0.01, 3)
-        if pts is None or len(pts) < 6:
-            return None
-        pts = pts + np.float32([x0, y0])
-        nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.prev, gray, pts, None, winSize=(21, 21), maxLevel=3)
-        ok = st.ravel() == 1
-        if ok.sum() < 6:
-            return None
-        d = np.median((nxt - pts)[ok].reshape(-1, 2), axis=0)
-        return float(d[0]), float(d[1])
+        return box_flow(self.prev, gray, box)
 
     @staticmethod
     def smooth(track, box, now):
@@ -214,6 +219,133 @@ def apply_mask(frame, boxes, mode, strength, pad, oval):
         m = cv2.GaussianBlur(m, (0, 0), max(0.5, min(sw, sh) * 0.04))
         m = cv2.resize(m, (rw, rh), interpolation=cv2.INTER_LINEAR)
         roi[:] = cv2.blendLinear(eff, roi, m, 1.0 - m)
+
+
+# ───────────────────────────── ники над объектами ─────────────────────────────
+
+
+class Follow:
+    """Ведёт объект, над которым висит ник: оптический поток по точкам внутри рамки, как у лиц.
+
+    Поток сам не знает, что на месте объекта уже фон (объект закрыли рукой или унесли), поэтому рамка
+    каждый кадр сверяется с образцом, снятым при выборе. Не похоже LOST секунд — объект ищется
+    по всему кадру. Рамка — в долях кадра: [x, y, w, h].
+    """
+    LOST = 0.4
+    KEEP = 0.45   # сходство с образцом, при котором в рамке всё ещё он
+    FOUND = 0.6   # сходство, с которого объект найден заново
+    SIDE = 48     # образец сравнивается уменьшенным до такой стороны — поиск по кадру за миллисекунды
+
+    def __init__(self, box):
+        self.box = list(box)
+        self.prev = self.templ = self.lost = None
+        self.k, self.templ_t = 1.0, 0.0
+
+    def look(self, gray):
+        return gray if self.k >= 1 else cv2.resize(gray, None, fx=self.k, fy=self.k, interpolation=cv2.INTER_AREA)
+
+    def take(self, small, x, y, w, h, now):
+        """Образец из рамки; однотонный (стена, потолок) не годится — сходство с ним ничего не значит."""
+        k = self.k
+        x0, y0 = int(round(x * k)), int(round(y * k))
+        patch = small[y0:y0 + max(4, int(round(h * k))), x0:x0 + max(4, int(round(w * k)))]
+        if min(patch.shape) >= 4 and patch.std() >= 4:
+            self.templ, self.templ_t = patch.copy(), now
+
+    def match(self, small, x=None, y=None):
+        """(сходство, левый верхний угол в пикселях кадра): возле (x, y) или, без них, по всему кадру."""
+        k, (th, tw) = self.k, self.templ.shape
+        rx0 = ry0 = 0
+        area = small
+        if x is not None:
+            m = max(4, int(0.3 * max(th, tw)))
+            rx0, ry0 = max(0, int(x * k) - m), max(0, int(y * k) - m)
+            area = small[ry0:int(y * k) + th + m, rx0:int(x * k) + tw + m]
+        if area.shape[0] < th or area.shape[1] < tw:
+            return 0.0, (x, y)
+        _, s, _, (mx, my) = cv2.minMaxLoc(cv2.matchTemplate(area, self.templ, cv2.TM_CCOEFF_NORMED))
+        return s, ((rx0 + mx) / k, (ry0 + my) / k)
+
+    def update(self, gray, now):
+        H, W = gray.shape
+        x, y, w, h = self.box[0] * W, self.box[1] * H, self.box[2] * W, self.box[3] * H
+        if self.prev is None or self.prev.shape != gray.shape:
+            w, h = min(w, W), min(h, H)
+            x, y = min(max(x, 0), W - w), min(max(y, 0), H - h)  # рамка целиком в кадре — образец без обрезки
+            self.box = [x / W, y / H, w / W, h / H]
+            self.k = min(1.0, self.SIDE / max(w, h))
+            self.take(self.look(gray), x, y, w, h, now)
+            self.prev = gray
+            return self.box
+        d = box_flow(self.prev, gray, (x, y, w, h))
+        self.prev = gray
+        if d is not None:
+            x, y = x + d[0], y + d[1]
+        if self.templ is not None:
+            small = self.look(gray)
+            s, at = self.match(small, x, y)
+            if s >= self.KEEP:
+                if d is None:  # точки потока потерялись, а образец рядом — встаём по нему
+                    x, y = at
+                self.lost = None
+                if s >= 0.8 and now - self.templ_t > 1.0 and 0 <= x <= W - w and 0 <= y <= H - h:
+                    self.take(small, x, y, w, h, now)  # объект медленно меняет вид (повернули) — образец за ним
+            elif self.lost is None:
+                self.lost = now
+            elif now - self.lost > self.LOST:
+                s, at = self.match(small)
+                if s >= self.FOUND:
+                    (x, y), self.lost = at, None
+                else:
+                    self.lost = now  # не нашёлся — следующий поиск не раньше чем через LOST, а не каждый кадр
+        # центр не уходит за край кадра, иначе потоку не за что зацепиться
+        x = min(max(x, -w / 2), W - w / 2)
+        y = min(max(y, -h / 2), H - h / 2)
+        self.box = [x / W, y / H, w / W, h / H]
+        return self.box
+
+
+TAG_HEIGHT = 0.045  # высота таблички с ником в долях кадра
+
+
+def nametag_image(name):
+    """Табличка с ником как в Майнкрафте: белый пиксельный текст на полупрозрачной чёрной плашке, BGRA.
+
+    Рисуется в «пикселях» шрифта, а в кадре растягивается без сглаживания. Нет пиксельного Pixeloid Sans —
+    тот же приём с обычным шрифтом без сглаживания.
+    """
+    pixel = "Pixeloid Sans" in QFontDatabase.families()
+    font = QFont("Pixeloid Sans" if pixel else "Maska Golos")
+    font.setPixelSize(9 if pixel else 10)
+    font.setStyleStrategy(QFont.StyleStrategy.NoAntialias)
+    fm = QFontMetricsF(font)
+    w, h = math.ceil(fm.horizontalAdvance(name)) + 4, math.ceil(fm.height()) + 1
+    img = QImage(w, h, QImage.Format.Format_ARGB32)
+    img.fill(QColor(0, 0, 0, 100))  # в игре плашка светлее (64), но на живой картинке так не читается
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing, False)
+    p.setFont(font)
+    p.setPen(QColor("white"))
+    p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, name)
+    p.end()
+    return qimage_to_bgra(img)
+
+
+def draw_tag(frame, tag, box):
+    """Ник над объектом: по центру над рамкой box ([x, y, w, h] в долях кадра), не вылезая за край кадра."""
+    H, W = frame.shape[:2]
+    th, tw = tag.shape[:2]
+    s = max(2, round(H * TAG_HEIGHT / th))
+    big = cv2.resize(tag, (tw * s, th * s), interpolation=cv2.INTER_NEAREST)
+    bh, bw = big.shape[:2]
+    x0 = int(round((box[0] + box[2] / 2) * W - bw / 2))
+    y0 = int(round(box[1] * H)) - bh - 3 * s
+    x0, y0 = min(max(x0, 0), max(0, W - bw)), min(max(y0, 0), max(0, H - bh))
+    x1, y1 = min(W, x0 + bw), min(H, y0 + bh)
+    big = big[:y1 - y0, :x1 - x0]
+    a = big[..., 3:].astype(np.float32) / 255.0
+    roi = frame[y0:y1, x0:x1]
+    roi[:] = (big[..., :3] * a + roi * (1.0 - a)).astype(np.uint8)
 
 
 # ───────────────────────────── свои маски ─────────────────────────────
@@ -588,6 +720,7 @@ class Worker(QThread):
     error = pyqtSignal(str)
     vcam_state = pyqtSignal(bool, str)
     face_state = pyqtSignal(str)  # "" — лицо с фото готово, иначе текст ошибки
+    stop_state = pyqtSignal(bool, int)  # (включён ли Stop Motion, сколько кадров снято)
 
     def __init__(self):
         super().__init__()
@@ -613,9 +746,48 @@ class Worker(QThread):
         self.bg_blur = 60
         self.low_light = False   # True — камере можно ронять кадры в темноте ради яркости
         self.fps60 = False       # False — обрабатываем 30 кадров в секунду: Discord больше и не показывает
+        self.tags = []           # ники над объектами: [{"id", "name", "img": BGRA таблички, "box": рамка при выборе}]
+        self.tag_boxes = {}      # где объекты с никами сейчас: {id: [x, y, w, h] в долях кадра}
         self.snapshot_to = None
+        self.stop_motion = False
+        self.stop_onion = True
+        self._stop_capture = False
+        self._stop_frame = None
+        self._stop_jpg = None
+        self._stop_count = 0
+        self._stop_lock = threading.Lock()
         self._restart = False
         self._running = True
+
+    def set_stop_motion(self, on):
+        on = bool(on)
+        with self._stop_lock:
+            self.stop_motion = on
+            if on and self._stop_frame is None:
+                self._stop_capture = True
+            count = self._stop_count
+        self.stop_state.emit(on, count)
+        return self.stop_status()
+
+    def capture_stop_frame(self):
+        with self._stop_lock:
+            self.stop_motion = True
+            self._stop_capture = True
+            count = self._stop_count
+        self.stop_state.emit(True, count)
+        return self.stop_status()
+
+    def stop_status(self):
+        with self._stop_lock:
+            return {
+                "enabled": self.stop_motion,
+                "has_frame": self._stop_frame is not None,
+                "frames_taken": self._stop_count,
+            }
+
+    def get_stop_jpg(self):
+        with self._stop_lock:
+            return self._stop_jpg
 
     def switch_device(self, dev):
         self.device = dev
@@ -675,6 +847,7 @@ class Worker(QThread):
         segmenter, bg_media, bg_spec, bg_t0 = None, None, None, 0.0
         bg_cache = (None, None, None)  # (кадр фона, размер, готовый фон) — картинка-фон не пересчитывается
         seg_job, seg_last, seg_t = None, None, 0.0  # вырезание человека идёт само по себе и не держит кадр
+        follows = {}  # id ника → Follow, который ведёт его объект
         try:
             mesh = face.FaceMesh(MESH_MODEL)
         except Exception as e:  # noqa: BLE001 — без сетки просто не будет проверки находок и замены лица
@@ -716,6 +889,11 @@ class Worker(QThread):
                                                    for f in faces]
                 scores = [] if faces is None else [float(f[14]) for f in faces]
                 now = time.monotonic()
+                tags = self.tags  # список меняется из окна только целиком
+                for gone in follows.keys() - {t["id"] for t in tags}:
+                    del follows[gone]
+                tagged = [(t, list(follows.setdefault(t["id"], Follow(t["box"])).update(gray, now))) for t in tags]
+                self.tag_boxes = {t["id"]: box for t, box in tagged}
                 tracks = tracker.update(gray, boxes, now, scores)
                 # находки, в которых детектор не уверен (дверь, рука, узор на обоях), проверяем сеткой лица:
                 # у настоящего лица она уверена, у всего остального — нет
@@ -742,7 +920,7 @@ class Worker(QThread):
                         seg_last, seg_job = seg_job.result(timeout=None if seg_last is None else 0.004), None
                     except FutureTimeout:
                         pass
-                return {"now": now, "live": live, "seg": seg_last}
+                return {"now": now, "live": live, "seg": seg_last, "tags": tagged}
             except Exception as e:  # noqa: BLE001 — кадр всё равно закроется при отрисовке
                 tracker = Tracker()  # сбрасываем дорожки, чтобы одна сломанная не держала кадр чёрным
                 seg_job = None
@@ -823,19 +1001,58 @@ class Worker(QThread):
                         effects.apply(img, t["pts"], t["fx"], now, self.effects, self.effect_opts)
 
         def output(img, info, vcam, mirror, snap):
+            tags = []
             if info is not None:
                 try:
                     finish(img, info)
+                    tags = info["tags"]
                 except Exception as e:  # noqa: BLE001 — лицо уже закрыто, но кадр без фона мог бы выдать комнату
                     img[:] = 0
                     self.error.emit(f"Ошибка обработки, кадр закрыт: {e}")
+            # превью зеркальное, а ники в нём должны читаться — рисуем их отдельно поверх отражённого кадра
+            view = cv2.flip(img, 1) if mirror else img
+            for t, box in tags:
+                draw_tag(img, t["img"], box)
+                if mirror:
+                    draw_tag(view, t["img"], [1.0 - box[0] - box[2]] + box[1:])
+            out_img = img
+            if self.stop_motion:
+                captured_now = None
+                with self._stop_lock:
+                    if self._stop_capture or self._stop_frame is None:
+                        self._stop_frame = img.copy()
+                        self._stop_capture = False
+                        self._stop_count += 1
+                        captured_now = self._stop_count
+                        # миниатюра для телефона (480px по ширине — быстро грузится по Wi-Fi)
+                        sh, sw = img.shape[:2]
+                        if sw > 480:
+                            thumb = cv2.resize(img, (480, max(1, int(sh * 480 / sw))))
+                        else:
+                            thumb = img
+                        ok_jpg, buf = cv2.imencode(".jpg", thumb, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                        if ok_jpg:
+                            self._stop_jpg = buf.tobytes()
+                    frozen = self._stop_frame
+                if captured_now is not None:
+                    self.stop_state.emit(True, captured_now)
+                if frozen is not None:
+                    if frozen.shape[:2] != img.shape[:2]:
+                        out_img = cv2.resize(frozen, (img.shape[1], img.shape[0]))
+                    else:
+                        out_img = frozen
+                    frozen_view = cv2.flip(out_img, 1) if mirror else out_img
+                    if self.stop_onion:
+                        view = cv2.addWeighted(view, 0.65, frozen_view, 0.35, 0)
+                    else:
+                        view = frozen_view
             if vcam is not None:
-                vcam.send(img)
+                vcam.send(out_img)
             if snap:
                 snap.parent.mkdir(parents=True, exist_ok=True)
-                cv2.imwrite(str(snap), img)
-            h, w = img.shape[:2]
-            rgb = cv2.cvtColor(cv2.flip(img, 1) if mirror else img, cv2.COLOR_BGR2RGB)
+                cv2.imwrite(str(snap), out_img)
+            h, w = view.shape[:2]
+            rgb = cv2.cvtColor(view, cv2.COLOR_BGR2RGB)
             self.frame.emit(QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy())
 
         t_prev, fps = time.monotonic(), 0.0
@@ -886,6 +1103,7 @@ class Worker(QThread):
                 grab.stop()
                 grab = self.start_grabber()
                 tracker = Tracker()
+                follows.clear()  # кадр другой камеры — объекты ищутся заново по образцам
                 if sent:
                     sent.result()
                 if vcam:
@@ -964,11 +1182,58 @@ class Worker(QThread):
 # ───────────────────────────── виджеты ─────────────────────────────
 
 class Preview(QWidget):
+    """Превью камеры. Мышью отмечается объект для ника: рамкой или щелчком по нему, правая кнопка — меню ника.
+    Точки уходят в долях кадра, без зеркала превью."""
+    picked = pyqtSignal(float, float, float, float)  # x0, y0, x1, y1
+    poked = pyqtSignal(float, float, QPointF)  # правая кнопка: точка в долях кадра и на экране — для меню
+
+    CLICK_SIDE = 0.14  # щелчок выбирает квадрат такой доли ширины картинки
+
     def __init__(self):
         super().__init__()
         self.img = None
         self.message = "Подключаю камеру…"
+        self.mirror = True
+        self.target = QRectF()  # где на виджете картинка
+        self.drag = None        # (откуда, докуда) — рамка, пока её тянут
         self.setMinimumSize(480, 300)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def norm(self, p):
+        """Точка виджета → доли картинки (без зеркала), с обрезкой по её краю."""
+        t = self.target
+        x = min(max((p.x() - t.x()) / t.width(), 0.0), 1.0)
+        y = min(max((p.y() - t.y()) / t.height(), 0.0), 1.0)
+        return (1.0 - x if self.mirror else x), y
+
+    def mousePressEvent(self, e):
+        if self.img is None or self.target.isEmpty():
+            return
+        if e.button() == Qt.MouseButton.RightButton:
+            self.poked.emit(*self.norm(e.position()), e.globalPosition())
+        elif e.button() == Qt.MouseButton.LeftButton and self.target.contains(e.position()):
+            self.drag = (e.position(), e.position())
+
+    def mouseMoveEvent(self, e):
+        if self.drag:
+            self.drag = (self.drag[0], e.position())
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if not self.drag or e.button() != Qt.MouseButton.LeftButton:
+            return
+        a, b = self.drag
+        self.drag = None
+        self.update()
+        (ax, ay), (bx, by) = self.norm(a), self.norm(b)
+        x0, y0, x1, y1 = min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)
+        t = self.target
+        if (x1 - x0) * t.width() >= 12 and (y1 - y0) * t.height() >= 12:
+            self.picked.emit(x0, y0, x1, y1)
+            return
+        # щелчок — квадрат вокруг точки
+        hw, hh = self.CLICK_SIDE / 2, self.CLICK_SIDE / 2 * t.width() / t.height()
+        self.picked.emit(ax - hw, ay - hh, ax + hw, ay + hh)
 
     def set_image(self, img):
         self.img, self.message = img, None
@@ -993,6 +1258,13 @@ class Preview(QWidget):
             p.setClipPath(path)
             p.drawImage(target, self.img)
             p.setClipping(False)
+            self.target = target
+        if self.drag:
+            band = QRectF(self.drag[0], self.drag[1]).normalized().intersected(self.target)
+            p.setPen(QPen(QColor(ACCENT), 1.5))
+            p.setBrush(QColor(143, 224, 59, 40))
+            p.drawRoundedRect(band, 4, 4)
+            p.setBrush(Qt.BrushStyle.NoBrush)
         if self.message:
             p.setPen(QColor(MUTED if self.img is None else INK))
             f = QFont("Maska Golos", 11)
@@ -1564,6 +1836,16 @@ class Main(QMainWindow):
         s.addWidget(self.laser_dir)
         s.addSpacing(8)
 
+        s.addWidget(section("Ники"))
+        s.addWidget(caption("Обведите в превью мышью кота, собаку или любой предмет — над ним появится ник, "
+                            "как в Майнкрафте, и будет ездить за ним. "
+                            "Правая кнопка по нику — переименовать или убрать."))
+        self.tag_rows = QVBoxLayout()
+        self.tag_rows.setContentsMargins(0, 0, 0, 0)
+        self.tag_rows.setSpacing(6)
+        s.addLayout(self.tag_rows)
+        s.addSpacing(8)
+
         s.addWidget(section("Камера"))
         self.cam = QComboBox()
         self.cam.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1586,6 +1868,24 @@ class Main(QMainWindow):
         s.addWidget(self.mirror)
         self.vcam = ToggleRow("Виртуальная камера", False, self.vcam_idle_text())
         s.addWidget(self.vcam)
+
+        self.stop_motion = ToggleRow(
+            "Стоп-кадр (Stop Motion)", False,
+            "В Discord/OBS идёт замороженный кадр. Обновляется кнопкой ниже, клавишей F9 или с телефона.",
+        )
+        s.addWidget(self.stop_motion)
+        self.stop_capture_btn = QPushButton("Снять стоп-кадр (F9)")
+        self.stop_capture_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        s.addWidget(self.stop_capture_btn)
+        self.stop_onion = ToggleRow(
+            "Живое превью + тень кадра", True,
+            "В окне видно вас вживую поверх прошлого стоп-кадра, а в виртуальную камеру идёт только стоп-кадр.",
+        )
+        s.addWidget(self.stop_onion)
+        self.stop_addr = QLabel("", objectName="hint")
+        self.stop_addr.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.stop_addr.setWordWrap(True)
+        s.addWidget(self.stop_addr)
         s.addStretch()
 
         bottom = QVBoxLayout()
@@ -1609,6 +1909,21 @@ class Main(QMainWindow):
         self.worker.stats.connect(self.on_stats)
         self.worker.error.connect(self.preview.set_message)
         self.worker.vcam_state.connect(self.on_vcam)
+        self.worker.stop_state.connect(self.on_stop_state)
+        self.stop_server = None
+        if not os.environ.get("MASKA_SELFTEST"):
+            self.stop_server = stopmotion.StopMotionServer(
+                on_capture=self.worker.capture_stop_frame,
+                on_set_enabled=self.worker.set_stop_motion,
+                get_status=self.worker.stop_status,
+                get_frame_jpg=self.worker.get_stop_jpg,
+            )
+            if self.stop_server.start():
+                self.stop_addr.setText(f"Пульт для телефона (Wi-Fi): {self.stop_server.address}")
+            else:
+                self.stop_addr.setText("Пульт для телефона: не удалось открыть порт")
+        else:
+            self.stop_addr.setText("Пульт для телефона: тест")
 
         self.update_kind = updater.install_kind(APP_DIR)
         self.update_info = None
@@ -1630,6 +1945,9 @@ class Main(QMainWindow):
         self.oval.toggle.toggled.connect(lambda v: setattr(self.worker, "oval", v))
         self.failsafe.toggle.toggled.connect(lambda v: setattr(self.worker, "failsafe", v))
         self.mirror.toggle.toggled.connect(lambda v: setattr(self.worker, "mirror", v))
+        self.mirror.toggle.toggled.connect(lambda v: setattr(self.preview, "mirror", v))
+        self.preview.picked.connect(self.add_tag)
+        self.preview.poked.connect(self.tag_menu)
         self.low_light.toggle.toggled.connect(self.worker.set_low_light)
         self.fps60.toggle.toggled.connect(lambda v: setattr(self.worker, "fps60", v))
         self.rotate.toggle.toggled.connect(lambda v: setattr(self.worker, "rotate", v))
@@ -1643,12 +1961,15 @@ class Main(QMainWindow):
         self.laser_colors.changed.connect(lambda c: self.worker.effect_opts.__setitem__("laser_color", c))
         self.laser_dir.changed.connect(lambda d: self.worker.effect_opts.__setitem__("laser_dir", d))
         self.bg_mode.changed.connect(self.on_bg_mode)
+        self.stop_motion.toggle.toggled.connect(self.worker.set_stop_motion)
+        self.stop_onion.toggle.toggled.connect(lambda v: setattr(self.worker, "stop_onion", v))
+        self.stop_capture_btn.clicked.connect(self.worker.capture_stop_frame)
+        QShortcut(QKeySequence(Qt.Key.Key_F9), self, activated=self.worker.capture_stop_frame)
         self.bg_blur.slider.valueChanged.connect(lambda v: setattr(self.worker, "bg_blur", v))
         self.bg_gallery.picked.connect(self.set_bg)
         self.bg_gallery.add_clicked.connect(lambda: self.add_dialog(target="bg"))
         self.bg_gallery.remove_clicked.connect(self.remove_mask)
         self.bg_gallery.edit_clicked.connect(self.edit_mask)
-        from PyQt6.QtGui import QKeySequence, QShortcut
         QShortcut(QKeySequence.StandardKey.Paste, self, activated=self.paste)
         self.worker.face_state.connect(self.on_face_state)
         self.vcam.toggle.toggled.connect(lambda v: setattr(self.worker, "want_vcam", v))
@@ -1674,6 +1995,7 @@ class Main(QMainWindow):
         w.strength, w.pad = self.strength.slider.value(), self.pad.slider.value() / 100
         w.oval, w.failsafe = self.oval.toggle.isChecked(), self.failsafe.toggle.isChecked()
         w.mirror, w.rotate = self.mirror.toggle.isChecked(), self.rotate.toggle.isChecked()
+        self.preview.mirror = w.mirror
         w.match_color, w.keep_mouth = self.match_color.toggle.isChecked(), self.keep_mouth.toggle.isChecked()
         w.feather = self.feather.slider.value() / 100
         self.low_light.toggle.setChecked(st.value("low_light", False, type=bool))
@@ -2073,6 +2395,72 @@ class Main(QMainWindow):
                 self.vcam.hint.setText(self.vcam_idle_text())
                 self.vcam.hint.setStyleSheet("")
 
+    # ── ники ──
+
+    def ask_name(self, old=""):
+        dlg = QInputDialog(self)
+        dlg.setWindowTitle("Ник")
+        dlg.setLabelText("Как его зовут?")
+        dlg.setTextValue(old)
+        dlg.setOkButtonText("Готово")
+        dlg.setCancelButtonText("Отмена")
+        dlg.setStyleSheet(f"QInputDialog {{ background: {PANEL}; }}")
+        dlg.resize(320, dlg.sizeHint().height())
+        if dlg.exec() != QInputDialog.DialogCode.Accepted:
+            return ""
+        return dlg.textValue().strip()[:32]
+
+    def find_tag(self, tid):
+        return next((t for t in self.worker.tags if t["id"] == tid), None)
+
+    def set_tags(self, tags):
+        self.worker.tags = tags  # список целиком — поток камеры не увидит его наполовину изменённым
+        while self.tag_rows.count():
+            self.tag_rows.takeAt(0).widget().deleteLater()
+        for t in tags:
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(6)
+            name = QPushButton(t["name"])
+            name.setToolTip("Переименовать")
+            name.setCursor(Qt.CursorShape.PointingHandCursor)
+            name.clicked.connect(lambda _, tid=t["id"]: self.rename_tag(tid))
+            h.addWidget(name, 1)
+            rm = QPushButton("Убрать")
+            rm.setCursor(Qt.CursorShape.PointingHandCursor)
+            rm.clicked.connect(lambda _, tid=t["id"]: self.remove_tag(tid))
+            h.addWidget(rm)
+            self.tag_rows.addWidget(row)
+
+    def add_tag(self, x0, y0, x1, y1):
+        name = self.ask_name()
+        if name:
+            self.set_tags(self.worker.tags + [{"id": uuid.uuid4().hex[:8], "name": name, "img": nametag_image(name),
+                                               "box": [x0, y0, x1 - x0, y1 - y0]}])
+
+    def rename_tag(self, tid):
+        tag = self.find_tag(tid)
+        name = self.ask_name(tag["name"]) if tag else ""
+        if name:
+            self.set_tags([dict(t, name=name, img=nametag_image(name)) if t["id"] == tid else t
+                           for t in self.worker.tags])
+
+    def remove_tag(self, tid):
+        self.set_tags([t for t in self.worker.tags if t["id"] != tid])
+
+    def tag_menu(self, x, y, at):
+        """Правая кнопка по объекту с ником или по самой табличке над ним."""
+        for tid, (bx, by, bw, bh) in self.worker.tag_boxes.items():
+            half = max(bw / 2, 0.08)
+            if abs(x - bx - bw / 2) <= half and by - TAG_HEIGHT * 2 <= y <= by + bh and self.find_tag(tid):
+                menu = QMenu(self)
+                menu.addAction(f"Переименовать «{self.find_tag(tid)['name']}»…").triggered.connect(
+                    lambda: self.rename_tag(tid))
+                menu.addAction("Убрать ник").triggered.connect(lambda: self.remove_tag(tid))
+                menu.exec(at.toPoint())
+                return
+
     def toast(self, text):
         self.preview.set_message(text)
         self.toast_timer.start()
@@ -2082,9 +2470,21 @@ class Main(QMainWindow):
         self.worker.snapshot_to = path
         self.toast(f"Снимок сохранён: {path.name}")
 
+    def on_stop_state(self, on, count):
+        if self.stop_motion.toggle.isChecked() != on:
+            self.stop_motion.toggle.blockSignals(True)
+            self.stop_motion.toggle.setChecked(on)
+            self.stop_motion.toggle.blockSignals(False)
+        if on and count > 0:
+            self.stop_capture_btn.setText(f"Снять стоп-кадр (F9) · #{count}")
+        else:
+            self.stop_capture_btn.setText("Снять стоп-кадр (F9)")
+
     def closeEvent(self, e):
         if not os.environ.get("MASKA_SELFTEST"):
             self.save()
+        if self.stop_server is not None:
+            self.stop_server.stop()
         self.worker.stop()
         super().closeEvent(e)
 

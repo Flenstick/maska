@@ -96,6 +96,7 @@ jobs:
           merge-multiple: true
       - name: Заметки к релизу
         run: |
+          [ -f Maska-Remote.apk ] && cp Maska-Remote.apk out/Maska-Remote.apk
           v="${TAG#v}"
           awk -v v="$v" '$0 ~ "^## "v"( |$)" {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
           cat >> notes.md <<'MD'
@@ -109,6 +110,8 @@ jobs:
           ```sh
           curl -fsSL https://raw.githubusercontent.com/Flenstick/maska/main/packaging/arch/install.sh | sh
           ```
+
+          **Пульт для телефона (Android)**: скачайте `Maska-Remote.apk` ниже, введите IP из окна Маски (или просто откройте этот адрес в браузере телефона).
           MD
       - name: Релиз
         env:
